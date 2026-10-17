@@ -789,6 +789,7 @@ struct State {
 
     // face --> pool slot lookup
     FaceSlot csmap;
+    std::vector<FaceSlot> css;
     bool cson = false;
     int csdim = 0;
 
@@ -851,7 +852,7 @@ static inline void append_verts(std::vector<int32_t>& out, State& st, int p, ran
 // apply sometimes false since there isn't always a csmap (i.e. H1 or during AE)
 static inline void cs_clear(State& st, rank_t z, bool apply) {
     if (!apply) return;
-    st.csmap.set(comb_index(lvl_verts_of(st, st.csdim, z), st.csdim + 1, st.binom), 0);
+    st.css[st.csdim].set(comb_index(lvl_verts_of(st, st.csdim, z), st.csdim + 1, st.binom), 0);
 }
 
 // special case for if r \partial = {y}, remove y from each R[x] st y in R[y]
@@ -972,7 +973,8 @@ static void register_active(State& st, rank_t rk, slot_t rslot, const int32_t* v
 static void resolve_bar(State& st, int d, SSet& bar, value_t sdiam) {
     SetDict& Rd = st.R[d - 1];
     SetDict& Rid = st.Ri[d - 1];
-    bool apply_cs = st.cson && (d - 1 == st.csdim);
+    st.csdim = d - 1;
+    bool apply_cs = (d - 1 < st.n);
     rank_t j = bar.back();
     value_t jdiam = lvl_diam_of(st, d - 1, j);
 
@@ -1318,106 +1320,88 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
     st.coface_buf.assign(n + 2, 0);
     st.top_buf.assign(n + 1, 0);
 
-    // dimension 1
-    {
-        const bool want_h1 = n >= 1;
-        SetDict* R1 = want_h1 ? &st.R[1] : nullptr;
-        SetDict* Ri1 = want_h1 ? &st.Ri[1] : nullptr;
-        const EdgeList& ed = st.edges;
-        bool wsx = st.want_spx;
-        std::vector<int32_t>& sb0 = st.sbirth[0];
-        std::vector<int32_t>& sd0 = st.sdeath[0];
-        for (size_t e = 1; e <= ed.count; ++e) {
-            int lo = ed.verts[2 * (e - 1)];
-            int hi = ed.verts[2 * (e - 1) + 1];
-            int32_t a = uf.find(lo), b = uf.find(hi);
-            value_t ediam = ed.diam[e - 1];
-            if (a == b) {
-                // birth in dimension 1
-                if (want_h1) {
-                    rank_t er = (rank_t)e;
-                    R1->singleton(er, er);
-                    Ri1->singleton(er, er);
-
-                    // Active enumeration if H1
-                    if (n == 1) {
-                        st.top_buf[0] = lo; st.top_buf[1] = hi;
-                        comb_t xidx = comb_index(&ed.verts[2 * (e - 1)], 2, st.binom);
-                        run_active_enumeration(st, er, xidx, st.top_buf.data(), ediam);
-                    }
-                }
-            } else {
-                // death in dimension 0: the younger representative dies
-                int32_t jj = std::max(a, b), oo = std::min(a, b);
-                uf.parent[jj] = oo;
-                if (ediam != 0.0) {
-                    st.pairs[0].push_back({ 0.0, ediam });
-                    if (wsx) {  // the younger root is the vertex whose class dies here
-                        sb0.push_back(jj);
-                        sd0.push_back((int32_t)lo); sd0.push_back((int32_t)hi);
-                    }
-                }
-            }
-        }
+    // Maintain face incidence for every degree needed by a later cell.
+    st.css.resize(n + 1);
+    for (int d = 1; d < n; ++d) st.css[d].init(st.binom(nv, d + 1));
+    for (int d = 2; d <= n; ++d) {
+        st.R[d].side_vpc = d + 1;
+        st.Ri[d].side_vpc = d + 1;
     }
-
-    // dimension > 1
-    if (n >= 2) {
-        for (int d = 2; d <= n; ++d) {
-            comb_t uni = st.binom(nv, d);
-            st.csmap.init(uni);
-            {
-                std::vector<rank_t> live;
-                st.R[d - 1].keys(live);
-                for (rank_t z : live)
-                    st.csmap.set(comb_index(lvl_verts_of(st, d - 1, z), d, st.binom),
-                                 st.R[d - 1].slot(z));
-            }
-            st.cson = true;
-            st.csdim = d - 1;
-
-            int m = d + 1;
-            SetDict& Rd = st.R[d];
-            SetDict& Rid = st.Ri[d];
-            SetDict& Rprev = st.R[d - 1];
-            Rd.side_vpc = m;
-            Rid.side_vpc = m;
-            rank_t next_rank = 0;
-
-            // streaming generation one edge at a time
-            generate_stream(st.edges, st.dist, d, st.binom,
-                [&](value_t sdiam, const int32_t* cv, int edge0, int edge1) {
-                    rank_t sr = ++next_rank;
-                    st.bar.clear();
-                    for (int omit = 1; omit <= m; ++omit) {
-                        comb_t f = face_index_without(cv, m, omit, st.binom);
-                        slot_t fs = st.csmap.get(f);
-                        if (fs) sset_xor(st.bar, Rprev.at(fs), st.buf);
-                    }
-                    if (st.bar.empty()) {
-                        slot_t s1 = Rd.singleton(sr, sr);
-                        slot_t s2 = Rid.singleton(sr, sr);
-                        Rd.set_side(s1, sdiam, cv);
-                        Rid.set_side(s2, sdiam, cv);
-                        if (d == n) {
-                            comb_t xidx = comb_index(cv, m, st.binom);
-                            run_active_enumeration(st, sr, xidx, cv, sdiam, edge0, edge1);
-                        }
-                    } else {
-                        // on a death this leaves the death simplex in top_buf for resolve_bar
-                        if (st.want_spx)
-                            std::memcpy(st.top_buf.data(), cv, sizeof(int32_t) * (size_t)m);
-                        resolve_bar(st, d, st.bar, sdiam);
-                    }
-                });
-
-            // dimension d-1 final
-            st.cson = false;
-            st.csmap.init(0);
-            emit_infinite(st, d - 1);
-            st.R[d - 1] = SetDict();
-            st.Ri[d - 1] = SetDict();
+    std::vector<rank_t> next_rank(n + 1, 0);
+    int dimension = 2;
+    auto consume = [&](value_t sdiam, const int32_t* cv, int edge0, int edge1) {
+        const int d = dimension, m = d + 1;
+        rank_t sr = ++next_rank[d];
+        st.bar.clear();
+        SetDict& prev = st.R[d - 1];
+        for (int omit = 1; omit <= m; ++omit) {
+            comb_t f = face_index_without(cv, m, omit, st.binom);
+            slot_t fs = st.css[d - 1].get(f);
+            if (fs) sset_xor(st.bar, prev.at(fs), st.buf);
         }
+        if (st.bar.empty()) {
+            slot_t a = st.R[d].singleton(sr, sr);
+            slot_t b = st.Ri[d].singleton(sr, sr);
+            st.R[d].set_side(a, sdiam, cv);
+            st.Ri[d].set_side(b, sdiam, cv);
+            comb_t ci = comb_index(cv, m, st.binom);
+            if (d < n) st.css[d].set(ci, a);
+            else run_active_enumeration(st, sr, ci, cv, sdiam, edge0, edge1);
+        } else {
+            if (st.want_spx) std::memcpy(st.top_buf.data(), cv, sizeof(int32_t) * (size_t)m);
+            resolve_bar(st, d, st.bar, sdiam);
+        }
+    };
+
+    std::vector<uint64_t> g((size_t)st.words * nv, 0);
+    EdStream<decltype(consume)> C;
+    C.g = g.data(); C.words = st.words; C.n = nv; C.bt = &st.binom;
+    C.stack.assign(n + 1, 0);
+    C.merged.assign(n + 2, 0);
+    C.scratch.assign((size_t)(n + 1) * st.words, 0);
+    C.emit = &consume;
+
+    // Total order: selected edge first, then dimension, then colex.
+    for (size_t k = 0; k < st.edges.count; ++k) {
+        int lo = st.edges.verts[2 * k], hi = st.edges.verts[2 * k + 1];
+        value_t r = st.edges.diam[k];
+        int a = uf.find(lo), b = uf.find(hi);
+        if (a == b) {
+            if (n >= 1) {
+                rank_t er = (rank_t)k + 1;
+                slot_t slot = st.R[1].singleton(er, er);
+                st.Ri[1].singleton(er, er);
+                if (n == 1) {
+                    st.top_buf[0] = lo; st.top_buf[1] = hi;
+                    run_active_enumeration(st, er, st.binom(hi, 2) + lo, st.top_buf.data(), r, lo, hi);
+                } else st.css[1].set(st.binom(hi, 2) + lo, slot);
+            }
+        } else {
+            int young = std::max(a, b), old = std::min(a, b);
+            uf.parent[young] = old;
+            if (r != 0) {
+                st.pairs[0].push_back({0, r});
+                if (st.want_spx) {
+                    st.sbirth[0].push_back(young);
+                    st.sdeath[0].push_back(lo); st.sdeath[0].push_back(hi);
+                }
+            }
+        }
+
+        if (n >= 2) {
+            const uint64_t* gu = g.data() + (size_t)lo * st.words;
+            const uint64_t* gv = g.data() + (size_t)hi * st.words;
+            uint64_t* cand = C.scratch.data();
+            uint64_t any = 0;
+            for (int t = 0; t < st.words; ++t) { cand[t] = gu[t] & gv[t]; any |= cand[t]; }
+            C.base[0] = lo; C.base[1] = hi; C.diam = r;
+            if (any) for (dimension = 2; dimension <= n; ++dimension) {
+                C.vpc = dimension + 1;
+                C.rec(cand, dimension - 1, 0);
+            }
+        }
+        g[(size_t)lo * st.words + (hi >> 6)] |= (uint64_t)1 << (hi & 63);
+        g[(size_t)hi * st.words + (lo >> 6)] |= (uint64_t)1 << (lo & 63);
     }
 
     // dimension 0 infinite intervals
@@ -1429,7 +1413,7 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
                 st.sdeath[0].push_back(-1); st.sdeath[0].push_back(-1);
             }
         }
-    emit_infinite(st, n);   // dimension n infinite intervals
+    for (int d = 1; d <= n; ++d) emit_infinite(st, d);
 
     if (simplex_pairs && out_spx) {
         out_spx->assign(n + 1, {});
