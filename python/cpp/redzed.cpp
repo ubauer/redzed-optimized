@@ -665,23 +665,6 @@ struct EdStream {
     const BinomialTable* bt = nullptr;
     value_t diam = 0;
     int32_t base[2] = {0, 0};
-    // The simplices of a tie group of edges are collected and sorted by (selected edge, index),
-    // which is the order in which the generator already produces them.
-    bool accumulate = false;
-    size_t edge_pos = 0;
-    std::vector<std::pair<size_t, comb_t>> akey;
-    std::vector<int32_t> avert, aedge;
-    void flush() {
-        size_t c = akey.size();
-        if (!c) return;
-        std::vector<uint32_t> ord(c);
-        for (size_t i = 0; i < c; ++i) ord[i] = (uint32_t)i;
-        std::sort(ord.begin(), ord.end(),
-                  [&](uint32_t a, uint32_t b) { return akey[a] < akey[b]; });
-        for (size_t i = 0; i < c; ++i)
-            (*emit)(diam, &avert[(size_t)ord[i] * vpc], aedge[2 * ord[i]], aedge[2 * ord[i] + 1]);
-        akey.clear(); avert.clear(); aedge.clear();
-    }
     std::vector<int32_t> stack, merged;
     std::vector<uint64_t> scratch;
     F* emit = nullptr;
@@ -694,13 +677,7 @@ struct EdStream {
             m[t++] = (base[i] < stack[j]) ? base[i++] : stack[j--];
         while (i < 2) m[t++] = base[i++];
         while (j >= 0) m[t++] = stack[j--];
-        if (accumulate) {   // several edges of this length: keep the simplex and sort the tie group
-            akey.push_back(std::make_pair(edge_pos, comb_index(m, vpc, *bt)));
-            avert.insert(avert.end(), m, m + vpc);
-            aedge.push_back(base[0]); aedge.push_back(base[1]);
-        } else {
-            (*emit)(diam, m, base[0], base[1]);
-        }
+        (*emit)(diam, m, base[0], base[1]);
     }
 
     void rec(uint64_t* cand, int need, int depth) {
@@ -755,7 +732,6 @@ static void generate_stream(const EdgeList& edges, const DistanceMatrix& dist,
         // need to walk in edge length tie groups
         while (jend < E && edges.diam[jend] == r) ++jend;
         C.diam = r;
-        C.accumulate = (jend != i + 1);
         for (size_t k = i; k < jend; ++k) {
             int u = edges.verts[2 * k], v = edges.verts[2 * k + 1];
             const uint64_t* gu = g.data() + (size_t)u * words;
@@ -763,13 +739,12 @@ static void generate_stream(const EdgeList& edges, const DistanceMatrix& dist,
             uint64_t* cand = &C.scratch[0];
             uint64_t any = 0;
             for (int t = 0; t < words; ++t) { cand[t] = gu[t] & gv[t]; any |= cand[t]; }   // intersection of words
-            C.base[0] = (int32_t)u; C.base[1] = (int32_t)v; C.edge_pos = k;
+            C.base[0] = (int32_t)u; C.base[1] = (int32_t)v;
             if (any) C.rec(cand, need, 0);
             // update g after edge has been processed
             g[(size_t)u * words + (v >> 6)] |= (uint64_t)1 << (v & 63);
             g[(size_t)v * words + (u >> 6)] |= (uint64_t)1 << (u & 63);
         }
-        if (C.accumulate) C.flush();
         i = jend;
     }
 }
