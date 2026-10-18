@@ -10,6 +10,7 @@
 #include <limits>
 #include <chrono>
 #include <stdexcept>
+#include <cassert>
 
 #ifdef _WIN32
 #ifndef NOMINMAX          // libstdc++ already sets it, msvc's stl does not
@@ -658,6 +659,23 @@ static void build_edges(const DistanceMatrix& dist, value_t threshold,
 // g = matrix storing G_<e, the graph with all edges less than current edge
 // need = number of vertices needed to form a d simplex when union with edge
 // emit = function to process simplex
+// A borrowed extension frontier from the generation forest. Its first bit
+// is the oldest cofacet for which the current simplex is the youngest facet.
+struct ExtensionFrontier {
+    const uint64_t* parent;
+    const uint64_t* neighbor;
+    int limit;
+    int first() const {
+        for (int word = 0; word * 64 < limit; ++word) {
+            uint64_t bits = parent[word] & neighbor[word];
+            if (word == (limit >> 6) && (limit & 63))
+                bits &= ((uint64_t)1 << (limit & 63)) - 1;
+            if (bits) return word * 64 + redzed_ctz64(bits);
+        }
+        return -1;
+    }
+};
+
 template <class F>
 struct EdStream {
     const uint64_t* g = nullptr;
@@ -670,14 +688,15 @@ struct EdStream {
     F* emit = nullptr;
 
     // merge {u,v} with stack[0..k-1] (descending) into ascending
-    inline void put(int k) {
+    inline void put(int k, const uint64_t* parent, int added) {
         int32_t* m = merged.data();
         int i = 0, j = k - 1, t = 0;
         while (i < 2 && j >= 0)
             m[t++] = (base[i] < stack[j]) ? base[i++] : stack[j--];
         while (i < 2) m[t++] = base[i++];
         while (j >= 0) m[t++] = stack[j--];
-        (*emit)(diam, m, base[0], base[1]);
+        const ExtensionFrontier frontier = {parent, g + (size_t)added * words, added};
+        (*emit)(diam, m, base[0], base[1], frontier);
     }
 
     void rec(uint64_t* cand, int need, int depth) {
@@ -691,7 +710,7 @@ struct EdStream {
                 int x = w * 64 + bp;            // vertex idx
                 if (x >= n) break;              // safeguard against leftover higher bits, nothing ever sets those bits so never actually fired
                 stack[depth] = (int32_t)x;      // this depths vert
-                if (need == 1) { put(depth + 1); }
+                if (need == 1) { put(depth + 1, cand, x); }
                 else {
                     uint64_t* nxt = &scratch[(size_t)(depth + 1) * words];
                     const uint64_t* gx = g + (size_t)x * words;
@@ -790,6 +809,8 @@ struct State {
     // face --> pool slot lookup
     FaceSlot csmap;
     std::vector<FaceSlot> css;
+    std::vector<std::vector<comb_t>> cleared;
+    std::vector<size_t> clear_pos;
     bool cson = false;
     int csdim = 0;
 
@@ -1268,6 +1289,48 @@ static void start_top_birth(State& st, rank_t rank, comb_t ci,
     else run_active_enumeration(st, rank, ci, verts, diameter, edge0, edge1, &ctx);
 }
 
+// Cancel a lower-dimensional apparent pair before allocating its newborn
+// basis label. The other facets already exist. Their annotation sum is the
+// remaining annotation of the current simplex after eliminating the new unit.
+static bool cancel_lower_pair(State& st, int d, rank_t rank, comb_t ci,
+                               const int32_t* verts, value_t diameter,
+                               const ExtensionFrontier& frontier) {
+    const int w = frontier.first();
+    if (w < 0) return false;
+    const int m = d + 1;
+    const int omitted = merge_vertex(st.coface_buf.data(), verts, m, w);
+    st.topbar.clear();
+    for (int omit = 1; omit <= m + 1; ++omit) {
+        if (omit == omitted) continue;
+        comb_t face = face_index_without(st.coface_buf.data(), m + 1, omit, st.binom);
+        slot_t slot = st.css[d].get(face);
+        if (slot) sset_xor(st.topbar, st.R[d].at(slot), st.buf);
+    }
+    comb_t partner = comb_index(st.coface_buf.data(), m + 1, st.binom);
+    auto& cleared = st.cleared[d + 1];
+    // Inserting a vertex below all nonedge vertices preserves parent colex order.
+    assert(cleared.empty() || cleared.back() < partner);
+    cleared.push_back(partner);
+    if (!st.topbar.empty()) {
+        SetDict& R = st.R[d];
+        SetDict& Ri = st.Ri[d];
+        slot_t slot = R.create(rank);
+        R.at(slot) = st.topbar;
+        R.touch(slot);
+        R.set_side(slot, diameter, verts);
+        st.css[d].set(ci, slot);
+        for (rank_t label : st.topbar) {
+            slot_t inverse = Ri.slot(label);
+            assert(inverse);
+            auto& uses = Ri.at(inverse);
+            assert(uses.empty() || uses.back() < rank);
+            uses.push_back(rank);
+            Ri.touch(inverse);
+        }
+    }
+    return true;
+}
+
 static void emit_infinite(State& st, int p) {
     if (p < 1) return;
     std::vector<rank_t> live;
@@ -1351,6 +1414,8 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
 
     // Maintain face incidence for every degree needed by a later cell.
     st.css.resize(n + 1);
+    st.cleared.resize(n + 1);
+    st.clear_pos.assign(n + 1, 0);
     for (int d = 1; d < n; ++d) st.css[d].init(st.binom(nv, d + 1));
     for (int d = 2; d <= n; ++d) {
         st.R[d].side_vpc = d + 1;
@@ -1358,9 +1423,14 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
     }
     std::vector<rank_t> next_rank(n + 1, 0);
     int dimension = 2;
-    auto consume = [&](value_t sdiam, const int32_t* cv, int edge0, int edge1) {
+    auto consume = [&](value_t sdiam, const int32_t* cv, int edge0, int edge1, const ExtensionFrontier& frontier) {
         const int d = dimension, m = d + 1;
         rank_t sr = ++next_rank[d];
+        comb_t ci = comb_index(cv, m, st.binom);
+        const auto& cleared = st.cleared[d];
+        size_t& cursor = st.clear_pos[d];
+        assert(cursor == cleared.size() || cleared[cursor] >= ci);
+        if (cursor < cleared.size() && cleared[cursor] == ci) { ++cursor; return; }
         st.bar.clear();
         SetDict& prev = st.R[d - 1];
         for (int omit = 1; omit <= m; ++omit) {
@@ -1369,9 +1439,8 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
             if (fs) sset_xor(st.bar, prev.at(fs), st.buf);
         }
         if (st.bar.empty()) {
-            comb_t ci = comb_index(cv, m, st.binom);
             if (d == n) start_top_birth(st, sr, ci, cv, sdiam, edge0, edge1);
-            else {
+            else if (!cancel_lower_pair(st, d, sr, ci, cv, sdiam, frontier)) {
                 slot_t a = st.R[d].singleton(sr, sr);
                 slot_t b = st.Ri[d].singleton(sr, sr);
                 st.R[d].set_side(a, sdiam, cv);
@@ -1396,6 +1465,10 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
     for (size_t k = 0; k < st.edges.count; ++k) {
         int lo = st.edges.verts[2 * k], hi = st.edges.verts[2 * k + 1];
         value_t r = st.edges.diam[k];
+        for (int d = 2; d <= n; ++d) {
+            assert(st.clear_pos[d] == st.cleared[d].size());
+            st.cleared[d].clear(); st.clear_pos[d] = 0;
+        }
         int a = uf.find(lo), b = uf.find(hi);
         if (a == b) {
             if (n >= 1) {
@@ -1404,9 +1477,15 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
                     st.top_buf[0] = lo; st.top_buf[1] = hi;
                     start_top_birth(st, er, st.binom(hi, 2) + lo, st.top_buf.data(), r, lo, hi);
                 } else {
-                    slot_t slot = st.R[1].singleton(er, er);
-                    st.Ri[1].singleton(er, er);
-                    st.css[1].set(st.binom(hi, 2) + lo, slot);
+                    int32_t vertices[2] = {lo, hi};
+                    const ExtensionFrontier frontier = {g.data() + (size_t)lo * st.words,
+                                                        g.data() + (size_t)hi * st.words, nv};
+                    comb_t ci = st.binom(hi, 2) + lo;
+                    if (!cancel_lower_pair(st, 1, er, ci, vertices, r, frontier)) {
+                        slot_t slot = st.R[1].singleton(er, er);
+                        st.Ri[1].singleton(er, er);
+                        st.css[1].set(ci, slot);
+                    }
                 }
             }
         } else {
