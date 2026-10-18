@@ -1194,10 +1194,12 @@ static void process_leftover(State& st, slot_t xslot, value_t top_diam) {
 
 // run active enumeration on a simplex with xrank, xidx, verts, and sdiam
 static void run_active_enumeration(State& st, rank_t xrank, comb_t xidx, const int32_t* verts,
-                                   value_t sdiam, int edge0 = -1, int edge1 = -1) {
+                                   value_t sdiam, int edge0 = -1, int edge1 = -1,
+                                   const EdgePrimaryContext* prepared = nullptr) {
     int n = st.n, m = n + 1;
     EdgePrimaryContext ctx;
-    if (edge0 < 0) ctx = edge_primary_context(verts, m, sdiam, st.dist, st.binom, st.nv);
+    if (prepared) ctx = *prepared;
+    else if (edge0 < 0) ctx = edge_primary_context(verts, m, sdiam, st.dist, st.binom, st.nv);
     else {
         ctx.edge = st.binom(edge1, 2) + edge0;
         ctx.first_nonedge = st.nv;
@@ -1206,7 +1208,7 @@ static void run_active_enumeration(State& st, rank_t xrank, comb_t xidx, const i
                 ctx.first_nonedge = verts[i]; break;
             }
     }
-    collect_candidates(st, verts, ctx.first_nonedge);      // step 1 extra vertex candinates
+    if (!prepared) collect_candidates(st, verts, ctx.first_nonedge);      // step 1 extra vertex candinates
     SetDict& Rn = st.R[n];
     slot_t xslot = Rn.slot(xrank);
 
@@ -1236,6 +1238,34 @@ static void run_active_enumeration(State& st, rank_t xrank, comb_t xidx, const i
         xslot = Rn.slot(xrank);
     }
     if (xslot) register_active(st, xrank, xslot, verts);    // register active if still active
+}
+
+// Fuse a top-dimensional birth with its immediate zero-persistence partner.
+// If no eligible cofacet has another active facet, any eligible cofacet has
+// reduced boundary exactly the newborn unit. The pair can be omitted without
+// creating a basis label or touching an old annotation. If no cofacet exists,
+// register the newborn directly. Otherwise use the full live-annotation update.
+static void start_top_birth(State& st, rank_t rank, comb_t ci,
+                            const int32_t* verts, value_t diameter,
+                            int edge0, int edge1) {
+    const int m = st.n + 1;
+    EdgePrimaryContext ctx = {st.binom(edge1, 2) + edge0, st.nv};
+    for (int i = 0; i < m; ++i)
+        if (verts[i] != edge0 && verts[i] != edge1) {
+            ctx.first_nonedge = verts[i]; break;
+        }
+    collect_candidates(st, verts, ctx.first_nonedge);
+    const bool isolated = st.seedverts.empty();
+    if (isolated && has_leftover_coface(st, verts, m, ctx, diameter)) return;
+
+    SetDict& R = st.R[st.n];
+    SetDict& Ri = st.Ri[st.n];
+    slot_t a = R.singleton(rank, rank);
+    slot_t b = Ri.singleton(rank, rank);
+    R.set_side(a, diameter, verts);
+    Ri.set_side(b, diameter, verts);
+    if (isolated) register_active(st, rank, a, verts);
+    else run_active_enumeration(st, rank, ci, verts, diameter, edge0, edge1, &ctx);
 }
 
 static void emit_infinite(State& st, int p) {
@@ -1339,13 +1369,15 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
             if (fs) sset_xor(st.bar, prev.at(fs), st.buf);
         }
         if (st.bar.empty()) {
-            slot_t a = st.R[d].singleton(sr, sr);
-            slot_t b = st.Ri[d].singleton(sr, sr);
-            st.R[d].set_side(a, sdiam, cv);
-            st.Ri[d].set_side(b, sdiam, cv);
             comb_t ci = comb_index(cv, m, st.binom);
-            if (d < n) st.css[d].set(ci, a);
-            else run_active_enumeration(st, sr, ci, cv, sdiam, edge0, edge1);
+            if (d == n) start_top_birth(st, sr, ci, cv, sdiam, edge0, edge1);
+            else {
+                slot_t a = st.R[d].singleton(sr, sr);
+                slot_t b = st.Ri[d].singleton(sr, sr);
+                st.R[d].set_side(a, sdiam, cv);
+                st.Ri[d].set_side(b, sdiam, cv);
+                st.css[d].set(ci, a);
+            }
         } else {
             if (st.want_spx) std::memcpy(st.top_buf.data(), cv, sizeof(int32_t) * (size_t)m);
             resolve_bar(st, d, st.bar, sdiam);
@@ -1368,12 +1400,14 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
         if (a == b) {
             if (n >= 1) {
                 rank_t er = (rank_t)k + 1;
-                slot_t slot = st.R[1].singleton(er, er);
-                st.Ri[1].singleton(er, er);
                 if (n == 1) {
                     st.top_buf[0] = lo; st.top_buf[1] = hi;
-                    run_active_enumeration(st, er, st.binom(hi, 2) + lo, st.top_buf.data(), r, lo, hi);
-                } else st.css[1].set(st.binom(hi, 2) + lo, slot);
+                    start_top_birth(st, er, st.binom(hi, 2) + lo, st.top_buf.data(), r, lo, hi);
+                } else {
+                    slot_t slot = st.R[1].singleton(er, er);
+                    st.Ri[1].singleton(er, er);
+                    st.css[1].set(st.binom(hi, 2) + lo, slot);
+                }
             }
         } else {
             int young = std::max(a, b), old = std::min(a, b);
