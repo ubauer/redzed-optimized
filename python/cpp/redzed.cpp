@@ -1091,7 +1091,7 @@ static bool coface_ready(int32_t* cand, const int32_t* xverts, int m, int32_t w,
 
 // Step 1: candidate vertices w such that xverts U {w} is a valid coface containing
 // another active simplex
-static void collect_candidates(State& st, const int32_t* xverts) {
+static void collect_candidates(State& st, const int32_t* xverts, int limit) {
     for (int32_t w : st.seedverts) {    // only need to reset vertices actually found, why seedverts is stored
         st.seen[w] = 0;
         st.seedlists[w].clear();
@@ -1109,6 +1109,7 @@ static void collect_candidates(State& st, const int32_t* xverts) {
         const auto& lsl = ar.ls[lsx - 1];   // pool slots
         for (size_t t = 0; t < lw.size(); ++t) {
             int w = lw[t];
+            if (w >= limit) continue;
             if (rbit(st, xextra, w)) {  // d(xextra,w)<=r, store
                 if (!st.seen[w]) {
                     st.seen[w] = 1;
@@ -1152,9 +1153,8 @@ static bool has_leftover_coface(State& st, const int32_t* xverts, int m, const E
             acc &= acc - 1;
             int cand = w * 64 + bp;
             if (cand >= nv) break;
-            if (coface_ready(st.coface_buf.data(), xverts, m, (int32_t)cand, ctx, r,
-                             st.dist, st.binom))
-                return true;    // break as soon as one exists
+            merge_vertex(st.coface_buf.data(), xverts, m, (int32_t)cand);
+            return true;    // membership in the earlier-edge graph certifies readiness
         }
     }
     return false;
@@ -1206,8 +1206,7 @@ static void run_active_enumeration(State& st, rank_t xrank, comb_t xidx, const i
                 ctx.first_nonedge = verts[i]; break;
             }
     }
-    advance_rbits(st, sdiam);
-    collect_candidates(st, verts);      // step 1 extra vertex candinates
+    collect_candidates(st, verts, ctx.first_nonedge);      // step 1 extra vertex candinates
     SetDict& Rn = st.R[n];
     slot_t xslot = Rn.slot(xrank);
 
@@ -1216,8 +1215,8 @@ static void run_active_enumeration(State& st, rank_t xrank, comb_t xidx, const i
         int32_t w = st.seedverts[t];
         const std::vector<slot_t>& sdw = st.seedlists[w];
         if (seeded_is_noop(Rn, xslot, sdw)) continue;
-        if (coface_ready(st.coface_buf.data(), verts, m, w, ctx, sdiam, st.dist, st.binom))
-            dirty |= process_seeded(st, xslot, sdw, sdiam);
+        merge_vertex(st.coface_buf.data(), verts, m, w);
+        dirty |= process_seeded(st, xslot, sdw, sdiam);
     }
 
     // fast path for if step 1 did nothing
@@ -1353,7 +1352,7 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
         }
     };
 
-    std::vector<uint64_t> g((size_t)st.words * nv, 0);
+    std::vector<uint64_t>& g = st.rbits;
     EdStream<decltype(consume)> C;
     C.g = g.data(); C.words = st.words; C.n = nv; C.bt = &st.binom;
     C.stack.assign(n + 1, 0);
@@ -1402,6 +1401,11 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
         }
         g[(size_t)lo * st.words + (hi >> 6)] |= (uint64_t)1 << (hi & 63);
         g[(size_t)hi * st.words + (lo >> 6)] |= (uint64_t)1 << (lo & 63);
+        const int wl = lo >> 6, wh = hi >> 6;
+        st.rlo[lo] = std::min(st.rlo[lo], wh);
+        st.rhi[lo] = std::max(st.rhi[lo], wh);
+        st.rlo[hi] = std::min(st.rlo[hi], wl);
+        st.rhi[hi] = std::max(st.rhi[hi], wl);
     }
 
     // dimension 0 infinite intervals
