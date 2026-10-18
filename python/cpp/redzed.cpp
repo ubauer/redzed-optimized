@@ -1268,7 +1268,8 @@ static void run_active_enumeration(State& st, rank_t xrank, comb_t xidx, const i
 // register the newborn directly. Otherwise use the full live-annotation update.
 static void start_top_birth(State& st, rank_t rank, comb_t ci,
                             const int32_t* verts, value_t diameter,
-                            int edge0, int edge1) {
+                            int edge0, int edge1,
+                            const ExtensionFrontier* frontier = nullptr) {
     const int m = st.n + 1;
     EdgePrimaryContext ctx = {st.binom(edge1, 2) + edge0, st.nv};
     for (int i = 0; i < m; ++i)
@@ -1277,7 +1278,7 @@ static void start_top_birth(State& st, rank_t rank, comb_t ci,
         }
     collect_candidates(st, verts, ctx.first_nonedge);
     const bool isolated = st.seedverts.empty();
-    if (isolated && has_leftover_coface(st, verts, m, ctx, diameter)) return;
+    if (isolated && (frontier ? frontier->first() >= 0 : has_leftover_coface(st, verts, m, ctx, diameter))) return;
 
     SetDict& R = st.R[st.n];
     SetDict& Ri = st.Ri[st.n];
@@ -1439,7 +1440,7 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
             if (fs) sset_xor(st.bar, prev.at(fs), st.buf);
         }
         if (st.bar.empty()) {
-            if (d == n) start_top_birth(st, sr, ci, cv, sdiam, edge0, edge1);
+            if (d == n) start_top_birth(st, sr, ci, cv, sdiam, edge0, edge1, &frontier);
             else if (!cancel_lower_pair(st, d, sr, ci, cv, sdiam, frontier)) {
                 slot_t a = st.R[d].singleton(sr, sr);
                 slot_t b = st.Ri[d].singleton(sr, sr);
