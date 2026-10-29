@@ -1,4 +1,9 @@
-﻿
+﻿// RedZeD, fully optimized: a hybrid of RedZeD and of coboundary reduction on the maximal-facet
+// forest, over F2. The simplices are reduced in the edge-colexicographic order, one edge at a time. The walk
+// of the steps (BlockWalker below) never generates the minimal children, which are cancelled together
+// with their facets, and omits only work that is certified to change nothing. Assertion builds
+// (without NDEBUG) recompute what is omitted.
+
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -653,12 +658,20 @@ static void build_edges(const DistanceMatrix& dist, value_t threshold,
 }
 
 // ------------------------------------------------------------
-// Dimensions >= 2: edge-driven streaming generation
+// Dimensions >= 2: the generation forest of an edge block
+//
+// For the edge e = {lo, hi}, let g be the graph of the strictly earlier
+// edges. A node is a set S of added vertices, listed in decreasing order,
+// and represents the simplex e u S. Its children add one vertex of
+//     F(S) = N_g(lo) n N_g(hi) n N_g(S) n [0, min S),
+// so F(S) is also the borrowed extension frontier of e u S: its minimum f
+// gives the apparent cofacet e u S u {f}. That first child is a leaf, since
+// nothing in F(S) lies below f. Every node is therefore exactly one of
+//   lower     F(S) nonempty; paired with its first child,
+//   upper     the first child of its parent, a leaf,
+//   critical  a leaf that is not a first child.
 // ------------------------------------------------------------
 
-// g = matrix storing G_<e, the graph with all edges less than current edge
-// need = number of vertices needed to form a d simplex when union with edge
-// emit = function to process simplex
 // A borrowed extension frontier from the generation forest. Its first bit
 // is the oldest cofacet for which the current simplex is the youngest facet.
 struct ExtensionFrontier {
@@ -676,96 +689,20 @@ struct ExtensionFrontier {
     }
 };
 
-template <class F>
-struct EdStream {
-    const uint64_t* g = nullptr;
-    int words = 0, n = 0, vpc = 0;
-    const BinomialTable* bt = nullptr;
-    value_t diam = 0;
-    int32_t base[2] = {0, 0};
-    std::vector<int32_t> stack, merged;
-    std::vector<uint64_t> scratch;
-    F* emit = nullptr;
+static inline bool bit_test(const uint64_t* a, int v) {
+    return (a[v >> 6] >> (v & 63)) & 1u;
+}
 
-    // merge {u,v} with stack[0..k-1] (descending) into ascending
-    inline void put(int k, const uint64_t* parent, int added) {
-        int32_t* m = merged.data();
-        int i = 0, j = k - 1, t = 0;
-        while (i < 2 && j >= 0)
-            m[t++] = (base[i] < stack[j]) ? base[i++] : stack[j--];
-        while (i < 2) m[t++] = base[i++];
-        while (j >= 0) m[t++] = stack[j--];
-        const ExtensionFrontier frontier = {parent, g + (size_t)added * words, added};
-        (*emit)(diam, m, base[0], base[1], frontier);
-    }
+// mask of the bits strictly below position b within its word
+static inline uint64_t below_mask(int b) {
+    return (b & 63) ? (((uint64_t)1 << (b & 63)) - 1) : 0;
+}
 
-    void rec(uint64_t* cand, int need, int depth) {
-        for (int w = 0; w < words; ++w) {   // number of words
-            // this depth's candidate set, word by word
-            // candidate set = \cap of N(x) for all current verts, but only those verts less than the last vert added
-            uint64_t wb = cand[w];
-            while (wb) {
-                int bp = redzed_ctz64(wb);      // lowest bit position
-                wb &= wb - 1;                   // clear that position
-                int x = w * 64 + bp;            // vertex idx
-                if (x >= n) break;              // safeguard against leftover higher bits, nothing ever sets those bits so never actually fired
-                stack[depth] = (int32_t)x;      // this depths vert
-                if (need == 1) { put(depth + 1, cand, x); }
-                else {
-                    uint64_t* nxt = &scratch[(size_t)(depth + 1) * words];
-                    const uint64_t* gx = g + (size_t)x * words;
-                    for (int t = 0; t < words; ++t) nxt[t] = cand[t] & gx[t];   // intersection with x
-                    int cw = x >> 6;            // keep only vertices below x
-                    for (int t = cw + 1; t < words; ++t) nxt[t] = 0;
-                    int rem = x & 63;
-                    if (cw < words) nxt[cw] &= (rem ? (((uint64_t)1 << rem) - 1) : 0);
-                    rec(nxt, need - 1, depth + 1);
-                }
-            }
-        }
-    }
-
-
-};
-
-template <class F>
-static void generate_stream(const EdgeList& edges, const DistanceMatrix& dist,
-                            int d, const BinomialTable& bt, F&& emit) {
-    int n = dist.n;
-    int words = (n + 63) / 64;
-    if (edges.count == 0) return;
-    std::vector<uint64_t> g((size_t)words * n, 0);
-    int need = d - 1;
-
-    EdStream<F> C;
-    C.g = g.data(); C.words = words; C.n = n; C.bt = &bt; C.vpc = d + 1;
-    C.stack.assign(need + 1, 0);
-    C.merged.assign(d + 2, 0);
-    C.scratch.assign((size_t)(need + 1) * words, 0);
-    C.emit = &emit;
-
-    size_t E = edges.count, i = 0;
-    while (i < E) {
-        value_t r = edges.diam[i];
-        size_t jend = i;
-        // need to walk in edge length tie groups
-        while (jend < E && edges.diam[jend] == r) ++jend;
-        C.diam = r;
-        for (size_t k = i; k < jend; ++k) {
-            int u = edges.verts[2 * k], v = edges.verts[2 * k + 1];
-            const uint64_t* gu = g.data() + (size_t)u * words;
-            const uint64_t* gv = g.data() + (size_t)v * words;
-            uint64_t* cand = &C.scratch[0];
-            uint64_t any = 0;
-            for (int t = 0; t < words; ++t) { cand[t] = gu[t] & gv[t]; any |= cand[t]; }   // intersection of words
-            C.base[0] = (int32_t)u; C.base[1] = (int32_t)v;
-            if (any) C.rec(cand, need, 0);
-            // update g after edge has been processed
-            g[(size_t)u * words + (v >> 6)] |= (uint64_t)1 << (v & 63);
-            g[(size_t)v * words + (u >> 6)] |= (uint64_t)1 << (u & 63);
-        }
-        i = jend;
-    }
+// first set bit of a among words [0, wl), or -1
+static inline int first_bit(const uint64_t* a, int wl) {
+    for (int w = 0; w < wl; ++w)
+        if (a[w]) return w * 64 + redzed_ctz64(a[w]);
+    return -1;
 }
 
 //############################################################################
@@ -809,8 +746,15 @@ struct State {
     // face --> pool slot lookup
     FaceSlot csmap;
     std::vector<FaceSlot> css;
-    std::vector<std::vector<comb_t>> cleared;
-    std::vector<size_t> clear_pos;
+    // Vertex certificates. kcnt[d][v] counts the annotated d-simplices
+    // (keys of R[d], 2 <= d < n) containing v, and kbits[d] marks the
+    // vertices with a nonzero count. acnt/abits do the same for the
+    // registered active n-simplices; aepoch changes whenever they change.
+    std::vector<std::vector<int32_t>> kcnt;
+    std::vector<std::vector<uint64_t>> kbits;
+    std::vector<int32_t> acnt;
+    std::vector<uint64_t> abits;
+    uint64_t aepoch = 0;
     bool cson = false;
     int csdim = 0;
 
@@ -869,11 +813,30 @@ static inline void append_verts(std::vector<int32_t>& out, State& st, int p, ran
     out.insert(out.end(), v, v + (p + 1));
 }
 
+// Vertex reference counts: a set of simplices covers v when one of them contains v.
+static inline void cover_add(std::vector<int32_t>& cnt, std::vector<uint64_t>& bits,
+                             const int32_t* v, int m) {
+    for (int i = 0; i < m; ++i)
+        if (cnt[v[i]]++ == 0) bits[v[i] >> 6] |= (uint64_t)1 << (v[i] & 63);
+}
+static inline void cover_remove(std::vector<int32_t>& cnt, std::vector<uint64_t>& bits,
+                                const int32_t* v, int m) {
+    for (int i = 0; i < m; ++i)
+        if (--cnt[v[i]] == 0) bits[v[i] >> 6] &= ~((uint64_t)1 << (v[i] & 63));
+}
+// The d-simplex with vertices v just received a nonzero annotation.
+static inline void key_added(State& st, int d, const int32_t* v) {
+    if (d >= 2 && d < st.n) cover_add(st.kcnt[d], st.kbits[d], v, d + 1);
+}
+
 // remove z from csmap (comb index --> slot)
 // apply sometimes false since there isn't always a csmap (i.e. H1 or during AE)
+// Called exactly when an annotated lower-dimensional key z is about to be erased.
 static inline void cs_clear(State& st, rank_t z, bool apply) {
     if (!apply) return;
-    st.css[st.csdim].set(comb_index(lvl_verts_of(st, st.csdim, z), st.csdim + 1, st.binom), 0);
+    const int32_t* v = lvl_verts_of(st, st.csdim, z);
+    if (st.csdim >= 2) cover_remove(st.kcnt[st.csdim], st.kbits[st.csdim], v, st.csdim + 1);
+    st.css[st.csdim].set(comb_index(v, st.csdim + 1, st.binom), 0);
 }
 
 // special case for if r \partial = {y}, remove y from each R[x] st y in R[y]
@@ -951,6 +914,7 @@ static void unregister_active(State& st, const std::vector<rank_t>& doomed) {
             }
             if (lr.empty()) { ar.face_slot.set(f, 0); ar.lfree.push_back(lsx); }
         }
+        if (st.n >= 2) { cover_remove(st.acnt, st.abits, base, ar.m); ++st.aepoch; }
         ar.slot_of.erase(rk);
         ar.freelist.push_back(slot);
     }
@@ -970,6 +934,7 @@ static void register_active(State& st, rank_t rk, slot_t rslot, const int32_t* v
     }
     int32_t* base = &ar.verts[(size_t)(slot - 1) * ar.m];
     for (int i = 0; i < ar.m; ++i) base[i] = verts[i];
+    if (st.n >= 2) { cover_add(st.acnt, st.abits, base, ar.m); ++st.aepoch; }
     ar.slot_of.set(rk, slot);
     for (int omit = 1; omit <= ar.m; ++omit) {
         comb_t f = face_index_without(base, ar.m, omit, st.binom);
@@ -1290,14 +1255,13 @@ static void start_top_birth(State& st, rank_t rank, comb_t ci,
     else run_active_enumeration(st, rank, ci, verts, diameter, edge0, edge1, &ctx);
 }
 
-// Cancel a lower-dimensional apparent pair before allocating its newborn
-// basis label. The other facets already exist. Their annotation sum is the
-// remaining annotation of the current simplex after eliminating the new unit.
-static bool cancel_lower_pair(State& st, int d, rank_t rank, comb_t ci,
-                               const int32_t* verts, value_t diameter,
-                               const ExtensionFrontier& frontier) {
-    const int w = frontier.first();
-    if (w < 0) return false;
+// Cancel a lower-dimensional apparent pair (sigma, sigma u {w}) before
+// allocating the newborn basis label of sigma. The other facets of the
+// partner already exist. Their annotation sum is the remaining annotation of
+// sigma after eliminating the new unit. The partner is the first child of
+// sigma in the generation forest, which the walker never emits.
+static void cancel_lower(State& st, int d, rank_t rank, comb_t ci,
+                         const int32_t* verts, value_t diameter, int w) {
     const int m = d + 1;
     const int omitted = merge_vertex(st.coface_buf.data(), verts, m, w);
     st.topbar.clear();
@@ -1307,11 +1271,6 @@ static bool cancel_lower_pair(State& st, int d, rank_t rank, comb_t ci,
         slot_t slot = st.css[d].get(face);
         if (slot) sset_xor(st.topbar, st.R[d].at(slot), st.buf);
     }
-    comb_t partner = comb_index(st.coface_buf.data(), m + 1, st.binom);
-    auto& cleared = st.cleared[d + 1];
-    // Inserting a vertex below all nonedge vertices preserves parent colex order.
-    assert(cleared.empty() || cleared.back() < partner);
-    cleared.push_back(partner);
     if (!st.topbar.empty()) {
         SetDict& R = st.R[d];
         SetDict& Ri = st.Ri[d];
@@ -1320,6 +1279,7 @@ static bool cancel_lower_pair(State& st, int d, rank_t rank, comb_t ci,
         R.touch(slot);
         R.set_side(slot, diameter, verts);
         st.css[d].set(ci, slot);
+        key_added(st, d, verts);
         for (rank_t label : st.topbar) {
             slot_t inverse = Ri.slot(label);
             assert(inverse);
@@ -1329,7 +1289,6 @@ static bool cancel_lower_pair(State& st, int d, rank_t rank, comb_t ci,
             Ri.touch(inverse);
         }
     }
-    return true;
 }
 
 static void emit_infinite(State& st, int p) {
@@ -1363,6 +1322,264 @@ static std::vector<SimplexPair> spx_pairs(State& st, int k) {
     }
     return out;
 }
+
+// ============================================================
+// Pruned traversal of one edge block
+//
+// The walker visits the generation forest of the current edge in the same
+// order as the full stream: one pass per dimension d = 2..n, children in
+// ascending vertex order, so that every state change happens in the original
+// order and ranks increase in that order. It omits only work that is
+// certified to change nothing:
+//
+// * Upper cells. The first child of a lower node is its apparent partner and
+//   a leaf. Its annotation update is performed when the lower node is
+//   cancelled, so it is never emitted (this replaces deferred clearing).
+// * Lower cells. A lower node and its first child form an apparent pair of
+//   the edge-primary order, hence a persistence pair, so the lower node is
+//   positive. Positivity depends only on cocycles of lower dimension, which
+//   the processing order (top cofaces handled at their youngest facet)
+//   updates identically. Its boundary annotation vanishes and is not
+//   computed. Below the top dimension, its substituted annotation sum is
+//   computed only when an annotated d-face of the partner may exist, which
+//   requires the partner to meet the annotated vertices in at least d+1
+//   vertices, including the partner vertex.
+// * Isolated top births. A lower top cell is a fused no-op when no facet is
+//   shared with a registered active simplex. Such a facet has n vertices, all
+//   covered by active simplices, so fewer than n covered vertices certify
+//   isolation. Children adjacent to the first child are lower, so whole words
+//   of certified children are skipped by bit operations.
+//
+// Assertion-enabled builds recompute the omitted quantities and check that
+// they are zero.
+// ============================================================
+
+struct BlockWalker {
+    State& st;
+    std::vector<rank_t>& next_rank;
+    const uint64_t* g;
+    int words, n, d = 2;
+    int32_t lo = 0, hi = 0;
+    value_t diam = 0;
+    std::vector<int32_t> stack;         // added vertices in decreasing order
+    std::vector<uint64_t> scratch;      // candidate sets F(S), one per depth
+    std::vector<int32_t> cv;            // sorted vertices of the current cell
+
+    BlockWalker(State& state, std::vector<rank_t>& ranks)
+        : st(state), next_rank(ranks), g(state.rbits.data()), words(state.words), n(state.n) {
+        stack.assign(n + 1, 0);
+        scratch.assign((size_t)(n + 1) * words, 0);
+        cv.assign(n + 2, 0);
+    }
+
+    // cv = {lo, hi} u stack[0..k-1] in ascending order
+    inline void assemble(int k) {
+        int32_t* m = cv.data();
+        int i = 0, j = k - 1, t = 0;
+        const int32_t base[2] = {lo, hi};
+        while (i < 2 && j >= 0) m[t++] = (base[i] < stack[j]) ? base[i++] : stack[j--];
+        while (i < 2) m[t++] = base[i++];
+        while (j >= 0) m[t++] = stack[j--];
+    }
+
+    // st.bar = sum of the annotations of the facets of cv (a d-simplex)
+    void boundary_annotation() {
+        const int m = d + 1;
+        st.bar.clear();
+        SetDict& prev = st.R[d - 1];
+        for (int omit = 1; omit <= m; ++omit) {
+            comb_t f = face_index_without(cv.data(), m, omit, st.binom);
+            slot_t fs = st.css[d - 1].get(f);
+            if (fs) sset_xor(st.bar, prev.at(fs), st.buf);
+        }
+    }
+
+#ifndef NDEBUG
+    // An omitted lower cell must be positive. Below the top dimension, its
+    // substituted annotation must vanish when not computed.
+    void check_omitted_lower(int k, int partner, bool top) {
+        assemble(k);
+        boundary_annotation();
+        assert(st.bar.empty());
+        const int m = d + 1;
+        if (!top) {
+            const int omitted = merge_vertex(st.coface_buf.data(), cv.data(), m, partner);
+            SSet sum;
+            for (int omit = 1; omit <= m + 1; ++omit) {
+                if (omit == omitted) continue;
+                comb_t face = face_index_without(st.coface_buf.data(), m + 1, omit, st.binom);
+                slot_t slot = st.css[d].get(face);
+                if (slot) sset_xor(sum, st.R[d].at(slot), st.buf);
+            }
+            assert(sum.empty());
+        } else {
+            collect_candidates(st, cv.data(), first_nonedge(m));
+            assert(st.seedverts.empty());
+        }
+    }
+    int first_nonedge(int m) const {
+        for (int i = 0; i < m; ++i)
+            if (cv[i] != lo && cv[i] != hi) return cv[i];
+        return st.nv;
+    }
+#endif
+
+    // A critical cell: a leaf that is not a first child. Full processing.
+    void critical(int k, rank_t sr, const ExtensionFrontier& frontier) {
+        const int m = d + 1;
+        assemble(k);
+        const comb_t ci = comb_index(cv.data(), m, st.binom);
+        boundary_annotation();
+        if (st.bar.empty()) {
+            if (d == n) {
+                start_top_birth(st, sr, ci, cv.data(), diam, lo, hi, &frontier);
+            } else {
+                slot_t a = st.R[d].singleton(sr, sr);
+                slot_t b = st.Ri[d].singleton(sr, sr);
+                st.R[d].set_side(a, diam, cv.data());
+                st.Ri[d].set_side(b, diam, cv.data());
+                st.css[d].set(ci, a);
+                key_added(st, d, cv.data());
+            }
+        } else {
+            if (st.want_spx) std::memcpy(st.top_buf.data(), cv.data(), sizeof(int32_t) * (size_t)m);
+            resolve_bar(st, d, st.bar, diam);
+        }
+    }
+
+    // Emit the children of the node stack[0..depth-1] as d-simplices, d < n.
+    void lower_level(const uint64_t* cand, int wl, int depth, int first) {
+        ++next_rank[d];                         // the first child: an upper cell, never emitted
+        const uint64_t* kb = st.kbits[d].data();
+        for (int w = first >> 6; w < wl; ++w) {
+            uint64_t bits = cand[w];
+            if (w == (first >> 6)) bits &= ~((uint64_t)1 << (first & 63));
+            while (bits) {
+                const int x = w * 64 + redzed_ctz64(bits);
+                bits &= bits - 1;
+                const rank_t sr = ++next_rank[d];
+                stack[depth] = x;
+                const uint64_t* gx = g + (size_t)x * words;
+                const ExtensionFrontier frontier = {cand, gx, x};
+                // first is the minimum of cand and lies below x, so it is the
+                // partner whenever it is adjacent to x
+                const int f = bit_test(gx, first) ? first : frontier.first();
+                if (f < 0) { critical(depth + 1, sr, frontier); continue; }
+                bool maybe = false;
+                if (bit_test(kb, f)) {
+                    int c = 1 + bit_test(kb, lo) + bit_test(kb, hi) + bit_test(kb, x);
+                    for (int i = 0; i < depth; ++i) c += bit_test(kb, stack[i]);
+                    maybe = c >= d + 1;
+                }
+                if (maybe) {
+                    assemble(depth + 1);
+#ifndef NDEBUG
+                    boundary_annotation();
+                    assert(st.bar.empty());
+#endif
+                    cancel_lower(st, d, sr, comb_index(cv.data(), d + 1, st.binom), cv.data(), diam, f);
+                }
+#ifndef NDEBUG
+                else check_omitted_lower(depth + 1, f, false);
+#endif
+            }
+        }
+    }
+
+    // Emit the children of the node stack[0..depth-1] as top simplices. A top
+    // rank only orders labels, so the child adding x receives r0 + 1 + x:
+    // ranks stay strictly increasing in processing order without counting
+    // the omitted children.
+    void top_level(const uint64_t* cand, int wl, int depth, int first) {
+        const rank_t r0 = next_rank[n];
+        next_rank[n] = r0 + st.nv;
+        const uint64_t* gf = g + (size_t)first * words;
+        int last = first;                       // children up to last are done
+        for (;;) {
+            const uint64_t* ab = st.abits.data();
+            int base = bit_test(ab, lo) + bit_test(ab, hi);
+            for (int i = 0; i < depth; ++i) base += bit_test(ab, stack[i]);
+            const uint64_t epoch = st.aepoch;
+            bool restart = false;
+            for (int w = last >> 6; w < wl && !restart; ++w) {
+                const uint64_t after = (w > (last >> 6)) ? ~(uint64_t)0
+                                     : ((last & 63) == 63) ? 0 : (~(uint64_t)0 << ((last & 63) + 1));
+                const uint64_t lower = cand[w] & gf[w] & after;     // adjacent to first: lower cells
+                uint64_t attention = cand[w] & ~gf[w] & after;      // other children: test their frontier
+                if (base >= n) attention |= lower;
+                else if (base == n - 1) attention |= lower & ab[w];
+                uint64_t visit = attention;
+#ifndef NDEBUG
+                visit |= lower;                 // also revisit certified children to check them
+#endif
+                while (visit) {
+                    const int bit = redzed_ctz64(visit);
+                    visit &= visit - 1;
+                    const int x = w * 64 + bit;
+                    stack[depth] = x;
+                    if (!((attention >> bit) & 1)) {
+#ifndef NDEBUG
+                        check_omitted_lower(depth + 1, first, true);
+#endif
+                        continue;
+                    }
+                    const uint64_t* gx = g + (size_t)x * words;
+                    const ExtensionFrontier frontier = {cand, gx, x};
+                    const rank_t sr = r0 + 1 + x;
+                    const int f = bit_test(gx, first) ? first : frontier.first();
+                    last = x;
+                    if (f < 0) {
+                        critical(depth + 1, sr, frontier);
+                    } else if (base + bit_test(ab, x) < n) {
+#ifndef NDEBUG
+                        check_omitted_lower(depth + 1, f, true);
+#endif
+                    } else {
+                        assemble(depth + 1);
+#ifndef NDEBUG
+                        boundary_annotation();
+                        assert(st.bar.empty());
+#endif
+                        start_top_birth(st, sr, comb_index(cv.data(), n + 1, st.binom),
+                                        cv.data(), diam, lo, hi, &frontier);
+                    }
+                    if (st.aepoch != epoch) { restart = true; break; }
+                }
+            }
+            if (!restart) break;
+        }
+    }
+
+    // Visit the subtree of the node stack[0..depth-1], whose candidate set
+    // F(S) occupies the first wl words of cand, emitting depth need-1 below it.
+    void walk(const uint64_t* cand, int wl, int depth, int need) {
+        const int first = first_bit(cand, wl);
+        if (first < 0) return;
+        if (need == 1) {
+            if (d < n) lower_level(cand, wl, depth, first);
+            else top_level(cand, wl, depth, first);
+            return;
+        }
+        uint64_t* nxt = &scratch[(size_t)(depth + 1) * words];
+        for (int w = first >> 6; w < wl; ++w) {
+            uint64_t bits = cand[w];
+            if (w == (first >> 6)) bits &= ~((uint64_t)1 << (first & 63));   // the first child is a leaf
+            while (bits) {
+                const int x = w * 64 + redzed_ctz64(bits);
+                bits &= bits - 1;
+                const uint64_t* gx = g + (size_t)x * words;
+                const int cw = x >> 6;
+                uint64_t any = 0;
+                for (int t = 0; t < cw; ++t) { nxt[t] = cand[t] & gx[t]; any |= nxt[t]; }
+                nxt[cw] = cand[cw] & gx[cw] & below_mask(x);
+                any |= nxt[cw];
+                if (!any) continue;
+                stack[depth] = x;
+                walk(nxt, cw + 1, depth + 1, need - 1);
+            }
+        }
+    }
+};
 
 // ============================================================
 // Main driver
@@ -1415,61 +1632,27 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
 
     // Maintain face incidence for every degree needed by a later cell.
     st.css.resize(n + 1);
-    st.cleared.resize(n + 1);
-    st.clear_pos.assign(n + 1, 0);
     for (int d = 1; d < n; ++d) st.css[d].init(st.binom(nv, d + 1));
+    st.kcnt.assign(n + 1, {});
+    st.kbits.assign(n + 1, {});
+    for (int d = 2; d < n; ++d) {
+        st.kcnt[d].assign(nv, 0);
+        st.kbits[d].assign(st.words, 0);
+    }
+    st.acnt.assign(nv, 0);
+    st.abits.assign(st.words, 0);
     for (int d = 2; d <= n; ++d) {
         st.R[d].side_vpc = d + 1;
         st.Ri[d].side_vpc = d + 1;
     }
     std::vector<rank_t> next_rank(n + 1, 0);
-    int dimension = 2;
-    auto consume = [&](value_t sdiam, const int32_t* cv, int edge0, int edge1, const ExtensionFrontier& frontier) {
-        const int d = dimension, m = d + 1;
-        rank_t sr = ++next_rank[d];
-        comb_t ci = comb_index(cv, m, st.binom);
-        const auto& cleared = st.cleared[d];
-        size_t& cursor = st.clear_pos[d];
-        assert(cursor == cleared.size() || cleared[cursor] >= ci);
-        if (cursor < cleared.size() && cleared[cursor] == ci) { ++cursor; return; }
-        st.bar.clear();
-        SetDict& prev = st.R[d - 1];
-        for (int omit = 1; omit <= m; ++omit) {
-            comb_t f = face_index_without(cv, m, omit, st.binom);
-            slot_t fs = st.css[d - 1].get(f);
-            if (fs) sset_xor(st.bar, prev.at(fs), st.buf);
-        }
-        if (st.bar.empty()) {
-            if (d == n) start_top_birth(st, sr, ci, cv, sdiam, edge0, edge1, &frontier);
-            else if (!cancel_lower_pair(st, d, sr, ci, cv, sdiam, frontier)) {
-                slot_t a = st.R[d].singleton(sr, sr);
-                slot_t b = st.Ri[d].singleton(sr, sr);
-                st.R[d].set_side(a, sdiam, cv);
-                st.Ri[d].set_side(b, sdiam, cv);
-                st.css[d].set(ci, a);
-            }
-        } else {
-            if (st.want_spx) std::memcpy(st.top_buf.data(), cv, sizeof(int32_t) * (size_t)m);
-            resolve_bar(st, d, st.bar, sdiam);
-        }
-    };
-
     std::vector<uint64_t>& g = st.rbits;
-    EdStream<decltype(consume)> C;
-    C.g = g.data(); C.words = st.words; C.n = nv; C.bt = &st.binom;
-    C.stack.assign(n + 1, 0);
-    C.merged.assign(n + 2, 0);
-    C.scratch.assign((size_t)(n + 1) * st.words, 0);
-    C.emit = &consume;
+    BlockWalker walker(st, next_rank);
 
     // Total order: selected edge first, then dimension, then colex.
     for (size_t k = 0; k < st.edges.count; ++k) {
         int lo = st.edges.verts[2 * k], hi = st.edges.verts[2 * k + 1];
         value_t r = st.edges.diam[k];
-        for (int d = 2; d <= n; ++d) {
-            assert(st.clear_pos[d] == st.cleared[d].size());
-            st.cleared[d].clear(); st.clear_pos[d] = 0;
-        }
         int a = uf.find(lo), b = uf.find(hi);
         if (a == b) {
             if (n >= 1) {
@@ -1482,7 +1665,10 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
                     const ExtensionFrontier frontier = {g.data() + (size_t)lo * st.words,
                                                         g.data() + (size_t)hi * st.words, nv};
                     comb_t ci = st.binom(hi, 2) + lo;
-                    if (!cancel_lower_pair(st, 1, er, ci, vertices, r, frontier)) {
+                    const int partner = frontier.first();
+                    if (partner >= 0) {
+                        cancel_lower(st, 1, er, ci, vertices, r, partner);
+                    } else {
                         slot_t slot = st.R[1].singleton(er, er);
                         st.Ri[1].singleton(er, er);
                         st.css[1].set(ci, slot);
@@ -1504,14 +1690,12 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
         if (n >= 2) {
             const uint64_t* gu = g.data() + (size_t)lo * st.words;
             const uint64_t* gv = g.data() + (size_t)hi * st.words;
-            uint64_t* cand = C.scratch.data();
+            uint64_t* cand = walker.scratch.data();
             uint64_t any = 0;
             for (int t = 0; t < st.words; ++t) { cand[t] = gu[t] & gv[t]; any |= cand[t]; }
-            C.base[0] = lo; C.base[1] = hi; C.diam = r;
-            if (any) for (dimension = 2; dimension <= n; ++dimension) {
-                C.vpc = dimension + 1;
-                C.rec(cand, dimension - 1, 0);
-            }
+            walker.lo = lo; walker.hi = hi; walker.diam = r;
+            if (any) for (walker.d = 2; walker.d <= n; ++walker.d)
+                walker.walk(cand, st.words, 0, walker.d - 1);
         }
         g[(size_t)lo * st.words + (hi >> 6)] |= (uint64_t)1 << (hi & 63);
         g[(size_t)hi * st.words + (lo >> 6)] |= (uint64_t)1 << (lo & 63);
