@@ -46,6 +46,25 @@ static inline int redzed_ctz64(uint64_t x) { return __builtin_ctzll(x); }
 typedef float value_t;
 typedef int64_t comb_t;    // combinatorial index of a simplex
 
+// Order of edges of equal length (option --ties): 0 by increasing combinatorial index (the
+// default), 1 by decreasing index (Ripser's edge order), 2 pseudo-randomly, by a bijective hash of
+// the index. Only the sort of the edges depends on it: everything else uses the graph of the
+// edges processed so far, so every choice gives the same barcode.
+#ifndef TIE_ORDER
+#define TIE_ORDER 0
+#endif
+static int tie_order = TIE_ORDER;
+static inline comb_t tie_key(comb_t e) {
+    if (tie_order == 1) return -e;
+    if (tie_order == 2) {
+        uint64_t z = (uint64_t)e + 0x9e3779b97f4a7c15ull;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        return (comb_t)(z ^ (z >> 31));
+    }
+    return e;
+}
+
 typedef int64_t rank_t;    // position of a simplex in its dimension's filtration order
 
 typedef int64_t slot_t;
@@ -513,7 +532,8 @@ static void sort_slice_small(std::vector<value_t>& diam, std::vector<int32_t>& v
     for (size_t t = 0; t < n; ++t) {
         size_t p = a + t - 1;
         sc.kvd[t] = diam[p];
-        sc.kv[t] = { comb_index(&verts[p * vpc], vpc, bt), (rank_t)p };
+        const comb_t ci = comb_index(&verts[p * vpc], vpc, bt);
+        sc.kv[t] = { vpc == 2 ? tie_key(ci) : ci, (rank_t)p };
     }
     std::vector<rank_t>& ord = sc.cnt;
     if (ord.size() < n) ord.resize(n);
@@ -1736,7 +1756,7 @@ int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr,
                 "usage: %s <matrix.bin> <dim> [--lower] [--timing] [--threshold R] "
-                "[--barcode] [--simplex-pairs]\n",
+                "[--barcode] [--simplex-pairs] [--ties increasing|decreasing|random]\n",
                 argv[0]);
         return 1;
     }
@@ -1752,6 +1772,13 @@ int main(int argc, char** argv) {
         else if (a == "--barcode") barcode = true;
         else if (a == "--lower") lower_input = true;
         else if (a == "--threshold" && i + 1 < argc) threshold = (value_t)atof(argv[++i]);
+        else if (a == "--ties" && i + 1 < argc) {
+            const std::string o = argv[++i];
+            if (o == "increasing") tie_order = 0;
+            else if (o == "decreasing") tie_order = 1;
+            else if (o == "random") tie_order = 2;
+            else { fprintf(stderr, "--ties takes increasing, decreasing or random\n"); return 1; }
+        }
         else { fprintf(stderr, "unrecognized argument: %s\n", a.c_str()); return 1; }
     }
 
