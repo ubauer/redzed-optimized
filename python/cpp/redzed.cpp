@@ -47,14 +47,16 @@ typedef float value_t;
 typedef int64_t comb_t;    // combinatorial index of a simplex
 
 // Order of edges of equal length (option --ties): 0 by increasing combinatorial index (the
-// default), 1 by decreasing index (Ripser's edge order), 2 pseudo-randomly, by a bijective hash of
-// the index. Only the sort of the edges depends on it: everything else uses the graph of the
-// edges processed so far, so every choice gives the same barcode.
+// default; the colexicographic order of the edges), 1 by decreasing index (Ripser's edge order),
+// 2 pseudo-randomly, by a bijective hash of the index, 3 lexicographically, by the smaller and
+// then the larger vertex. Only the sort of the edges depends on it: everything else uses the
+// graph of the edges processed so far, so every choice gives the same barcode.
 #ifndef TIE_ORDER
 #define TIE_ORDER 0
 #endif
 static int tie_order = TIE_ORDER;
-static inline comb_t tie_key(comb_t e) {
+// e is the combinatorial index of the edge {u, v}
+static inline comb_t tie_key(comb_t e, comb_t u, comb_t v) {
     if (tie_order == 1) return -e;
     if (tie_order == 2) {
         uint64_t z = (uint64_t)e + 0x9e3779b97f4a7c15ull;
@@ -62,6 +64,7 @@ static inline comb_t tie_key(comb_t e) {
         z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
         return (comb_t)(z ^ (z >> 31));
     }
+    if (tie_order == 3) return (std::min(u, v) << 32) | std::max(u, v);
     return e;
 }
 
@@ -533,7 +536,7 @@ static void sort_slice_small(std::vector<value_t>& diam, std::vector<int32_t>& v
         size_t p = a + t - 1;
         sc.kvd[t] = diam[p];
         const comb_t ci = comb_index(&verts[p * vpc], vpc, bt);
-        sc.kv[t] = { vpc == 2 ? tie_key(ci) : ci, (rank_t)p };
+        sc.kv[t] = { vpc == 2 ? tie_key(ci, verts[p * vpc], verts[p * vpc + 1]) : ci, (rank_t)p };
     }
     std::vector<rank_t>& ord = sc.cnt;
     if (ord.size() < n) ord.resize(n);
@@ -1756,7 +1759,7 @@ int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr,
                 "usage: %s <matrix.bin> <dim> [--lower] [--timing] [--threshold R] "
-                "[--barcode] [--simplex-pairs] [--ties increasing|decreasing|random]\n",
+                "[--barcode] [--simplex-pairs] [--ties increasing|decreasing|random|lexicographic]\n",
                 argv[0]);
         return 1;
     }
@@ -1777,7 +1780,8 @@ int main(int argc, char** argv) {
             if (o == "increasing") tie_order = 0;
             else if (o == "decreasing") tie_order = 1;
             else if (o == "random") tie_order = 2;
-            else { fprintf(stderr, "--ties takes increasing, decreasing or random\n"); return 1; }
+            else if (o == "lexicographic") tie_order = 3;
+            else { fprintf(stderr, "--ties takes increasing, decreasing, random or lexicographic\n"); return 1; }
         }
         else { fprintf(stderr, "unrecognized argument: %s\n", a.c_str()); return 1; }
     }
