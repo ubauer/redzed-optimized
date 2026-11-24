@@ -1,4 +1,8 @@
-﻿
+﻿// The filtration order is the edge-colexicographic order. A simplex has a child, a coface in the same
+// step whose youngest facet it is, if a candidate below its smallest vertex outside the selected
+// edge is a neighbor of that vertex. Such a simplex is the facet of an apparent pair, hence a birth,
+// and its bar is not computed. -DCHECK_CHILD_BIRTHS computes it anyway and aborts if it is not empty.
+
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -670,14 +674,14 @@ struct EdStream {
     F* emit = nullptr;
 
     // merge {u,v} with stack[0..k-1] (descending) into ascending
-    inline void put(int k) {
+    inline void put(int k, bool has_child) {
         int32_t* m = merged.data();
         int i = 0, j = k - 1, t = 0;
         while (i < 2 && j >= 0)
             m[t++] = (base[i] < stack[j]) ? base[i++] : stack[j--];
         while (i < 2) m[t++] = base[i++];
         while (j >= 0) m[t++] = stack[j--];
-        (*emit)(diam, m, base[0], base[1]);
+        (*emit)(diam, m, base[0], base[1], has_child);
     }
 
     void rec(uint64_t* cand, int need, int depth) {
@@ -691,7 +695,19 @@ struct EdStream {
                 int x = w * 64 + bp;            // vertex idx
                 if (x >= n) break;              // safeguard against leftover higher bits, nothing ever sets those bits so never actually fired
                 stack[depth] = (int32_t)x;      // this depths vert
-                if (need == 1) { put(depth + 1); }
+                if (need == 1) {
+                    // The simplex has a child, a coface adding a vertex below all its vertices
+                    // outside the selected edge whose youngest facet it is, if and only if a
+                    // candidate below x is a neighbor of x. Then it is the facet of an apparent
+                    // pair, hence a birth, and its bar is empty.
+                    const uint64_t* gx = g + (size_t)x * words;
+                    const int cw = x >> 6, rem = x & 63;
+                    bool has_child = false;
+                    for (int t = 0; t < cw && !has_child; ++t) has_child = (cand[t] & gx[t]) != 0;
+                    if (!has_child && rem)
+                        has_child = (cand[cw] & gx[cw] & (((uint64_t)1 << rem) - 1)) != 0;
+                    put(depth + 1, has_child);
+                }
                 else {
                     uint64_t* nxt = &scratch[(size_t)(depth + 1) * words];
                     const uint64_t* gx = g + (size_t)x * words;
@@ -1329,16 +1345,29 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
     }
     std::vector<rank_t> next_rank(n + 1, 0);
     int dimension = 2;
-    auto consume = [&](value_t sdiam, const int32_t* cv, int edge0, int edge1) {
+    auto consume = [&](value_t sdiam, const int32_t* cv, int edge0, int edge1, bool has_child) {
         const int d = dimension, m = d + 1;
         rank_t sr = ++next_rank[d];
         st.bar.clear();
         SetDict& prev = st.R[d - 1];
+#ifndef CHECK_CHILD_BIRTHS
+        // a simplex with a child is a birth: no need to compute its bar
+        if (!has_child)
+#endif
         for (int omit = 1; omit <= m; ++omit) {
             comb_t f = face_index_without(cv, m, omit, st.binom);
             slot_t fs = st.css[d - 1].get(f);
             if (fs) sset_xor(st.bar, prev.at(fs), st.buf);
         }
+#ifdef CHECK_CHILD_BIRTHS
+        if (has_child && !st.bar.empty()) {
+            std::fprintf(stderr, "a simplex with a child has a nonempty bar\n");
+            std::abort();
+        }
+#else
+        if (has_child) st.bar.clear();
+#endif
+
         if (st.bar.empty()) {
             slot_t a = st.R[d].singleton(sr, sr);
             slot_t b = st.Ri[d].singleton(sr, sr);
