@@ -665,11 +665,25 @@ struct EdStream {
     const BinomialTable* bt = nullptr;
     value_t diam = 0;
     int32_t base[2] = {0, 0};
+    // The simplices of a tie group of edges are collected and sorted by (selected edge, index),
+    // which is the order in which the generator already produces them.
+    bool accumulate = false;
+    size_t edge_pos = 0;
+    std::vector<std::pair<size_t, comb_t>> akey;
+    std::vector<int32_t> avert, aedge;
+    void flush() {
+        size_t c = akey.size();
+        if (!c) return;
+        std::vector<uint32_t> ord(c);
+        for (size_t i = 0; i < c; ++i) ord[i] = (uint32_t)i;
+        std::sort(ord.begin(), ord.end(),
+                  [&](uint32_t a, uint32_t b) { return akey[a] < akey[b]; });
+        for (size_t i = 0; i < c; ++i)
+            (*emit)(diam, &avert[(size_t)ord[i] * vpc], aedge[2 * ord[i]], aedge[2 * ord[i] + 1]);
+        akey.clear(); avert.clear(); aedge.clear();
+    }
     std::vector<int32_t> stack, merged;
     std::vector<uint64_t> scratch;
-    bool accumulate = false;
-    std::vector<comb_t> akey;
-    std::vector<int32_t> avert;
     F* emit = nullptr;
 
     // merge {u,v} with stack[0..k-1] (descending) into ascending
@@ -680,11 +694,12 @@ struct EdStream {
             m[t++] = (base[i] < stack[j]) ? base[i++] : stack[j--];
         while (i < 2) m[t++] = base[i++];
         while (j >= 0) m[t++] = stack[j--];
-        if (accumulate) {   // multiple edges have same length, store comb index to process them with streams created by other edges
-            akey.push_back(comb_index(m, vpc, *bt));
+        if (accumulate) {   // several edges of this length: keep the simplex and sort the tie group
+            akey.push_back(std::make_pair(edge_pos, comb_index(m, vpc, *bt)));
             avert.insert(avert.end(), m, m + vpc);
-        } else {            // edge is alone at that length
-            (*emit)(diam, m);
+            aedge.push_back(base[0]); aedge.push_back(base[1]);
+        } else {
+            (*emit)(diam, m, base[0], base[1]);
         }
     }
 
@@ -714,18 +729,7 @@ struct EdStream {
         }
     }
 
-    // sort and process all generated simps from ties
-    void flush() {
-        size_t c = akey.size();
-        if (!c) return;
-        std::vector<uint32_t> ord(c);
-        for (size_t i = 0; i < c; ++i) ord[i] = (uint32_t)i;
-        std::sort(ord.begin(), ord.end(),
-                  [&](uint32_t a, uint32_t b) { return akey[a] < akey[b]; });
-        for (size_t i = 0; i < c; ++i)
-            (*emit)(diam, &avert[(size_t)ord[i] * vpc]);
-        akey.clear(); avert.clear();
-    }
+
 };
 
 template <class F>
@@ -751,7 +755,7 @@ static void generate_stream(const EdgeList& edges, const DistanceMatrix& dist,
         // need to walk in edge length tie groups
         while (jend < E && edges.diam[jend] == r) ++jend;
         C.diam = r;
-        C.accumulate = (jend != i + 1);     // false if no ties, true otherwise
+        C.accumulate = (jend != i + 1);
         for (size_t k = i; k < jend; ++k) {
             int u = edges.verts[2 * k], v = edges.verts[2 * k + 1];
             const uint64_t* gu = g.data() + (size_t)u * words;
@@ -759,7 +763,7 @@ static void generate_stream(const EdgeList& edges, const DistanceMatrix& dist,
             uint64_t* cand = &C.scratch[0];
             uint64_t any = 0;
             for (int t = 0; t < words; ++t) { cand[t] = gu[t] & gv[t]; any |= cand[t]; }   // intersection of words
-            C.base[0] = (int32_t)u; C.base[1] = (int32_t)v;
+            C.base[0] = (int32_t)u; C.base[1] = (int32_t)v; C.edge_pos = k;
             if (any) C.rec(cand, need, 0);
             // update g after edge has been processed
             g[(size_t)u * words + (v >> 6)] |= (uint64_t)1 << (v & 63);
@@ -1062,18 +1066,49 @@ static inline value_t face_diameter(const int32_t* v, int m, int omit,
     return diam;
 }
 
-// Is xverts U {w} ready to appear, i.e. is xverts its youngest face?
-static bool coface_ready(int32_t* cand, const int32_t* xverts, int m, int32_t w, comb_t xidx,
-                         value_t xdiam, const DistanceMatrix& dist, const BinomialTable& bt) {
-    int total = m + 1;
-    int wpos = merge_vertex(cand, xverts, m, w);
-    for (int omit = 1; omit <= total; ++omit) {
-        if (omit == wpos) continue;
-        comb_t f = face_index_without(cand, total, omit, bt);
-        // xverts U {w} always has diam = diam xverts, so if f<xidx, face already born
-        if (f < xidx) continue;
-        if (!(face_diameter(cand, total, omit, dist) < xdiam)) return false;  // if f > xidx, needs to have smaller diam
+// Edge-primary forward order: diameter, maximum diametral edge index,
+// dimension, simplex combinatorial index. The youngest facet retains the
+// selected edge and deletes the smallest vertex outside that edge.
+struct EdgePrimaryContext {
+    comb_t edge;
+    int32_t first_nonedge;
+};
+
+static EdgePrimaryContext edge_primary_context(const int32_t* x, int m,
+                                               value_t r, const DistanceMatrix& dist,
+                                               const BinomialTable& bt, int nv) {
+    if (m == 2) return {bt(x[1], 2) + x[0], nv};
+    EdgePrimaryContext ctx = {-1, nv};
+    int a = -1, b = -1;
+    for (int j = 1; j < m; ++j)
+        for (int i = 0; i < j; ++i)
+            if (dist(x[i], x[j]) == r) {
+                comb_t e = bt(x[j], 2) + x[i];
+                if (e > ctx.edge) { ctx.edge = e; a = x[i]; b = x[j]; }
+            }
+    for (int i = 0; i < m; ++i)
+        if (x[i] != a && x[i] != b) { ctx.first_nonedge = x[i]; break; }
+    return ctx;
+}
+
+static bool coface_ready(int32_t* cand, const int32_t* xverts, int m, int32_t w,
+                         const EdgePrimaryContext& ctx, value_t D,
+                         const DistanceMatrix& dist, const BinomialTable& bt) {
+    // For edges, the new order is unchanged. Keep the cheaper existing test.
+    if (m == 2) {
+        if (w > xverts[0] && !(dist(w, xverts[1]) < D)) return false;
+        if (w > xverts[1] && !(dist(w, xverts[0]) < D)) return false;
+        merge_vertex(cand, xverts, m, w);
+        return true;
     }
+    if (w >= ctx.first_nonedge) return false;
+    for (int i = 0; i < m; ++i) {
+        value_t d = dist(w, xverts[i]);
+        if (d > D) return false;
+        if (d == D && bt(std::max(w, xverts[i]), 2) + std::min(w, xverts[i]) > ctx.edge)
+            return false;
+    }
+    merge_vertex(cand, xverts, m, w);
     return true;
 }
 
@@ -1110,7 +1145,7 @@ static void collect_candidates(State& st, const int32_t* xverts) {
 }
 
 // Step 2: does another coface exist not yet processed
-static bool has_leftover_coface(State& st, const int32_t* xverts, int m, comb_t xidx,
+static bool has_leftover_coface(State& st, const int32_t* xverts, int m, const EdgePrimaryContext& ctx,
                                 value_t r) {
     const uint64_t* rb = st.rbits.data();
     int words = st.words, nv = st.nv;
@@ -1121,6 +1156,9 @@ static bool has_leftover_coface(State& st, const int32_t* xverts, int m, comb_t 
         if (st.rlo[v] > wlo) wlo = st.rlo[v];
         if (st.rhi[v] < whi) whi = st.rhi[v];
     }
+    const int limit = ctx.first_nonedge;
+    if (limit == 0) return false;
+    whi = std::min(whi, (limit - 1) >> 6);
     for (int w = wlo; w <= whi; ++w) {
         uint64_t acc = rb[(size_t)xverts[0] * words + w];
         if (!acc) continue;
@@ -1129,13 +1167,15 @@ static bool has_leftover_coface(State& st, const int32_t* xverts, int m, comb_t 
             if (!acc) break;
         }
         if (!acc) continue;
-        acc &= ~st.seenbits[w];     // intersect with compliment of seen
+        acc &= ~st.seenbits[w];     // intersect with complement of seen
+        if (w == (limit >> 6) && (limit & 63))
+            acc &= ((uint64_t)1 << (limit & 63)) - 1;
         while (acc) {
             int bp = redzed_ctz64(acc);
             acc &= acc - 1;
             int cand = w * 64 + bp;
             if (cand >= nv) break;
-            if (coface_ready(st.coface_buf.data(), xverts, m, (int32_t)cand, xidx, r,
+            if (coface_ready(st.coface_buf.data(), xverts, m, (int32_t)cand, ctx, r,
                              st.dist, st.binom))
                 return true;    // break as soon as one exists
         }
@@ -1177,8 +1217,18 @@ static void process_leftover(State& st, slot_t xslot, value_t top_diam) {
 
 // run active enumeration on a simplex with xrank, xidx, verts, and sdiam
 static void run_active_enumeration(State& st, rank_t xrank, comb_t xidx, const int32_t* verts,
-                                   value_t sdiam) {
+                                   value_t sdiam, int edge0 = -1, int edge1 = -1) {
     int n = st.n, m = n + 1;
+    EdgePrimaryContext ctx;
+    if (edge0 < 0) ctx = edge_primary_context(verts, m, sdiam, st.dist, st.binom, st.nv);
+    else {
+        ctx.edge = st.binom(edge1, 2) + edge0;
+        ctx.first_nonedge = st.nv;
+        for (int i = 0; i < m; ++i)
+            if (verts[i] != edge0 && verts[i] != edge1) {
+                ctx.first_nonedge = verts[i]; break;
+            }
+    }
     advance_rbits(st, sdiam);
     collect_candidates(st, verts);      // step 1 extra vertex candinates
     SetDict& Rn = st.R[n];
@@ -1189,13 +1239,13 @@ static void run_active_enumeration(State& st, rank_t xrank, comb_t xidx, const i
         int32_t w = st.seedverts[t];
         const std::vector<slot_t>& sdw = st.seedlists[w];
         if (seeded_is_noop(Rn, xslot, sdw)) continue;
-        if (coface_ready(st.coface_buf.data(), verts, m, w, xidx, sdiam, st.dist, st.binom))
+        if (coface_ready(st.coface_buf.data(), verts, m, w, ctx, sdiam, st.dist, st.binom))
             dirty |= process_seeded(st, xslot, sdw, sdiam);
     }
 
     // fast path for if step 1 did nothing
     if (!dirty) {
-        if (has_leftover_coface(st, verts, m, xidx, sdiam)) {
+        if (has_leftover_coface(st, verts, m, ctx, sdiam)) {
             Rn.erase(xrank);
             st.Ri[n].erase(xrank);
             return;
@@ -1206,7 +1256,7 @@ static void run_active_enumeration(State& st, rank_t xrank, comb_t xidx, const i
 
     xslot = Rn.slot(xrank);     // x could have became inactive via step 1
     if (xslot) {
-        if (has_leftover_coface(st, verts, m, xidx, sdiam)) process_leftover(st, xslot, sdiam); // step 2 if still active
+        if (has_leftover_coface(st, verts, m, ctx, sdiam)) process_leftover(st, xslot, sdiam); // step 2 if still active
         xslot = Rn.slot(xrank);
     }
     if (xslot) register_active(st, xrank, xslot, verts);    // register active if still active
@@ -1361,7 +1411,7 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
 
             // streaming generation one edge at a time
             generate_stream(st.edges, st.dist, d, st.binom,
-                [&](value_t sdiam, const int32_t* cv) {
+                [&](value_t sdiam, const int32_t* cv, int edge0, int edge1) {
                     rank_t sr = ++next_rank;
                     st.bar.clear();
                     for (int omit = 1; omit <= m; ++omit) {
@@ -1376,7 +1426,7 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
                         Rid.set_side(s2, sdiam, cv);
                         if (d == n) {
                             comb_t xidx = comb_index(cv, m, st.binom);
-                            run_active_enumeration(st, sr, xidx, cv, sdiam);
+                            run_active_enumeration(st, sr, xidx, cv, sdiam, edge0, edge1);
                         }
                     } else {
                         // on a death this leaves the death simplex in top_buf for resolve_bar
