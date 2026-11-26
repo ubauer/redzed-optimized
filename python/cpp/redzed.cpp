@@ -1,7 +1,10 @@
-﻿// The filtration order is the edge-colexicographic order. A simplex has a child, a coface in the same
-// step whose youngest facet it is, if a candidate below its smallest vertex outside the selected
-// edge is a neighbor of that vertex. Such a simplex is the facet of an apparent pair, hence a birth,
-// and its bar is not computed. -DCHECK_CHILD_BIRTHS computes it anyway and aborts if it is not empty.
+﻿// The filtration order is the edge-colexicographic order, and only the leaves of the maximal-facet
+// forest that are not minimal children are reduced. A simplex with a child forms an apparent pair
+// with its minimal child, the coface adding the smallest candidate below its smallest vertex outside
+// the selected edge that is a neighbor of that vertex. The pair is cancelled when the simplex is
+// generated: instead of a new label, the simplex receives the sum of the annotations of the other
+// facets of its minimal child, which already exist, and the minimal child is never generated, nor
+// processed by active enumeration in the top dimension.
 
 #include <cstdio>
 #include <cstdint>
@@ -14,6 +17,7 @@
 #include <limits>
 #include <chrono>
 #include <stdexcept>
+#include <cassert>
 
 #ifdef _WIN32
 #ifndef NOMINMAX          // libstdc++ already sets it, msvc's stl does not
@@ -674,17 +678,20 @@ struct EdStream {
     F* emit = nullptr;
 
     // merge {u,v} with stack[0..k-1] (descending) into ascending
-    inline void put(int k, bool has_child) {
+    inline void put(int k, int child) {
         int32_t* m = merged.data();
         int i = 0, j = k - 1, t = 0;
         while (i < 2 && j >= 0)
             m[t++] = (base[i] < stack[j]) ? base[i++] : stack[j--];
         while (i < 2) m[t++] = base[i++];
         while (j >= 0) m[t++] = stack[j--];
-        (*emit)(diam, m, base[0], base[1], has_child);
+        (*emit)(diam, m, base[0], base[1], child);
     }
 
     void rec(uint64_t* cand, int need, int depth) {
+        // At the last level, cand is the set of children of the parent simplex, and its first
+        // vertex gives the minimal child, which is cancelled together with the parent.
+        bool minimal_child = (need == 1);
         for (int w = 0; w < words; ++w) {   // number of words
             // this depth's candidate set, word by word
             // candidate set = \cap of N(x) for all current verts, but only those verts less than the last vert added
@@ -696,17 +703,20 @@ struct EdStream {
                 if (x >= n) break;              // safeguard against leftover higher bits, nothing ever sets those bits so never actually fired
                 stack[depth] = (int32_t)x;      // this depths vert
                 if (need == 1) {
+                    if (minimal_child) { minimal_child = false; continue; }
                     // The simplex has a child, a coface adding a vertex below all its vertices
                     // outside the selected edge whose youngest facet it is, if and only if a
-                    // candidate below x is a neighbor of x. Then it is the facet of an apparent
-                    // pair, hence a birth, and its bar is empty.
+                    // candidate below x is a neighbor of x. The smallest such candidate gives
+                    // the minimal child, with which the simplex forms an apparent pair.
                     const uint64_t* gx = g + (size_t)x * words;
                     const int cw = x >> 6, rem = x & 63;
-                    bool has_child = false;
-                    for (int t = 0; t < cw && !has_child; ++t) has_child = (cand[t] & gx[t]) != 0;
-                    if (!has_child && rem)
-                        has_child = (cand[cw] & gx[cw] & (((uint64_t)1 << rem) - 1)) != 0;
-                    put(depth + 1, has_child);
+                    int child = -1;
+                    for (int t = 0; t <= cw && t < words; ++t) {
+                        uint64_t bits = cand[t] & gx[t];
+                        if (t == cw) bits &= rem ? (((uint64_t)1 << rem) - 1) : 0;
+                        if (bits) { child = t * 64 + redzed_ctz64(bits); break; }
+                    }
+                    put(depth + 1, child);
                 }
                 else {
                     uint64_t* nxt = &scratch[(size_t)(depth + 1) * words];
@@ -1255,6 +1265,86 @@ static void run_active_enumeration(State& st, rank_t xrank, comb_t xidx, const i
     if (xslot) register_active(st, xrank, xslot, verts);    // register active if still active
 }
 
+// Give the key rank of dimension d the annotation st.topbar, a sum of existing labels, instead of
+// a new label. Returns its slot, or 0 if the sum is empty.
+static slot_t store_substituted(State& st, int d, rank_t rank, value_t diameter, const int32_t* verts) {
+    if (st.topbar.empty()) return 0;
+    SetDict& R = st.R[d];
+    SetDict& Ri = st.Ri[d];
+    slot_t slot = R.create(rank);
+    R.at(slot) = st.topbar;
+    R.touch(slot);
+    R.set_side(slot, diameter, verts);
+    for (rank_t label : st.topbar) {
+        slot_t inverse = Ri.slot(label);
+        assert(inverse);
+        auto& uses = Ri.at(inverse);
+        assert(uses.empty() || uses.back() < rank);
+        uses.push_back(rank);
+        Ri.touch(inverse);
+    }
+    return slot;
+}
+
+// Below the top dimension: cancel the apparent pair of the simplex verts of dimension d and its
+// minimal child verts + {child}. The other facets of the child precede the simplex, and the sum of
+// their annotations is what remains of the annotation of the simplex after eliminating the new
+// label against the child.
+static void cancel_lower_pair(State& st, int d, rank_t rank, comb_t ci, const int32_t* verts,
+                              value_t diameter, int child) {
+    const int m = d + 1;
+    const int omitted = merge_vertex(st.coface_buf.data(), verts, m, child);
+    st.topbar.clear();
+    for (int omit = 1; omit <= m + 1; ++omit) {
+        if (omit == omitted) continue;
+        comb_t face = face_index_without(st.coface_buf.data(), m + 1, omit, st.binom);
+        slot_t slot = st.css[d].get(face);
+        if (slot) sset_xor(st.topbar, st.R[d].at(slot), st.buf);
+    }
+    slot_t slot = store_substituted(st, d, rank, diameter, verts);
+    if (slot) st.css[d].set(ci, slot);
+}
+
+// In the top dimension: the same cancellation for a simplex with a child, followed by active
+// enumeration of its other children. The other active facets of the minimal child are the seeds of
+// the child vertex.
+static void run_active_enumeration_with_child(State& st, rank_t xrank, const int32_t* verts,
+                                              value_t sdiam, int edge0, int edge1, int child) {
+    int n = st.n, m = n + 1;
+    EdgePrimaryContext ctx;
+    ctx.edge = st.binom(edge1, 2) + edge0;
+    ctx.first_nonedge = st.nv;
+    for (int i = 0; i < m; ++i)
+        if (verts[i] != edge0 && verts[i] != edge1) { ctx.first_nonedge = verts[i]; break; }
+    advance_rbits(st, sdiam);
+    collect_candidates(st, verts);
+    SetDict& Rn = st.R[n];
+    if (st.seen[child]) xor_many(st, st.topbar, Rn, 0, st.seedlists[child]);
+    else st.topbar.clear();
+    slot_t xslot = store_substituted(st, n, xrank, sdiam, verts);
+
+    for (size_t t = 0; t < st.seedverts.size(); ++t) {
+        int32_t w = st.seedverts[t];
+        if (w == child) continue;
+        const std::vector<slot_t>& sdw = st.seedlists[w];
+        if (seeded_is_noop(Rn, xslot, sdw)) continue;
+        if (coface_ready(st.coface_buf.data(), verts, m, w, ctx, sdiam, st.dist, st.binom))
+            process_seeded(st, xslot, sdw, sdiam);
+    }
+    if (!xslot) return;
+    xslot = Rn.slot(xrank);     // x could have become inactive
+    if (!xslot) return;
+    // a remaining child without other active facets, other than the minimal child, kills x
+    uint64_t& word = st.seenbits[child >> 6];
+    const uint64_t bit = (uint64_t)1 << (child & 63), saved = word & bit;
+    word |= bit;
+    bool leftover = has_leftover_coface(st, verts, m, ctx, sdiam);
+    word = (word & ~bit) | saved;
+    if (leftover) process_leftover(st, xslot, sdiam);
+    xslot = Rn.slot(xrank);
+    if (xslot) register_active(st, xrank, xslot, verts);
+}
+
 static void emit_infinite(State& st, int p) {
     if (p < 1) return;
     std::vector<rank_t> live;
@@ -1345,28 +1435,22 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
     }
     std::vector<rank_t> next_rank(n + 1, 0);
     int dimension = 2;
-    auto consume = [&](value_t sdiam, const int32_t* cv, int edge0, int edge1, bool has_child) {
+    auto consume = [&](value_t sdiam, const int32_t* cv, int edge0, int edge1, int child) {
         const int d = dimension, m = d + 1;
         rank_t sr = ++next_rank[d];
+        // a simplex with a child is cancelled against its minimal child
+        if (child >= 0) {
+            if (d < n) cancel_lower_pair(st, d, sr, comb_index(cv, m, st.binom), cv, sdiam, child);
+            else run_active_enumeration_with_child(st, sr, cv, sdiam, edge0, edge1, child);
+            return;
+        }
         st.bar.clear();
         SetDict& prev = st.R[d - 1];
-#ifndef CHECK_CHILD_BIRTHS
-        // a simplex with a child is a birth: no need to compute its bar
-        if (!has_child)
-#endif
         for (int omit = 1; omit <= m; ++omit) {
             comb_t f = face_index_without(cv, m, omit, st.binom);
             slot_t fs = st.css[d - 1].get(f);
             if (fs) sset_xor(st.bar, prev.at(fs), st.buf);
         }
-#ifdef CHECK_CHILD_BIRTHS
-        if (has_child && !st.bar.empty()) {
-            std::fprintf(stderr, "a simplex with a child has a nonempty bar\n");
-            std::abort();
-        }
-#else
-        if (has_child) st.bar.clear();
-#endif
 
         if (st.bar.empty()) {
             slot_t a = st.R[d].singleton(sr, sr);
@@ -1398,12 +1482,25 @@ redzed(DistanceMatrix& distIn, int n, value_t threshold, bool simplex_pairs = fa
         if (a == b) {
             if (n >= 1) {
                 rank_t er = (rank_t)k + 1;
-                slot_t slot = st.R[1].singleton(er, er);
-                st.Ri[1].singleton(er, er);
-                if (n == 1) {
-                    st.top_buf[0] = lo; st.top_buf[1] = hi;
-                    run_active_enumeration(st, er, st.binom(hi, 2) + lo, st.top_buf.data(), r, lo, hi);
-                } else st.css[1].set(st.binom(hi, 2) + lo, slot);
+                // the minimal child of the edge adds its smallest common neighbor by earlier edges
+                int child = -1;
+                {
+                    const uint64_t* gu = g.data() + (size_t)lo * st.words;
+                    const uint64_t* gv = g.data() + (size_t)hi * st.words;
+                    for (int t = 0; t < st.words; ++t)
+                        if (uint64_t bits = gu[t] & gv[t]) { child = t * 64 + redzed_ctz64(bits); break; }
+                }
+                st.top_buf[0] = lo; st.top_buf[1] = hi;
+                comb_t ci = st.binom(hi, 2) + lo;
+                if (child >= 0) {
+                    if (n == 1) run_active_enumeration_with_child(st, er, st.top_buf.data(), r, lo, hi, child);
+                    else cancel_lower_pair(st, 1, er, ci, st.top_buf.data(), r, child);
+                } else {
+                    slot_t slot = st.R[1].singleton(er, er);
+                    st.Ri[1].singleton(er, er);
+                    if (n == 1) run_active_enumeration(st, er, ci, st.top_buf.data(), r, lo, hi);
+                    else st.css[1].set(ci, slot);
+                }
             }
         } else {
             int young = std::max(a, b), old = std::min(a, b);
